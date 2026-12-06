@@ -4,8 +4,6 @@ base: 0x0
 size: 0x100
 params: []
 
-# 统计只在 stats 开着时才有存储。量命中率的时候要，流片可以关掉——
-# 两个 32 位计数器不算大，但「用不上的东西不例化」是这套的规矩。
 regs:
   - name: hits
     offset: 0x00
@@ -38,3 +36,44 @@ regs:
     desc: cache maintenance control
     fields:
       - { name: flush, bits: "0:0", sw: w, hw: r, swmod: true }
+
+  - name: cbo_addr
+    offset: 0x14
+    desc: target address for Zicbom cache line maintenance
+    feature: zicbom
+    fields: [ { name: val, width: 32, sw: rw, hw: r, reset: 0 } ]
+
+  - name: cbo_cmd
+    offset: 0x18
+    desc: Zicbom command (0=inval, 1=clean, 2=flush)
+    feature: zicbom
+    fields: [ { name: val, bits: "1:0", sw: w, hw: r, swmod: true } ]
+
+  - name: ecc_sts
+    offset: 0x1C
+    desc: Hsiao ECC correctable and uncorrectable error counts
+    feature: ecc
+    fields:
+      - { name: ce_cnt, bits: "15:0",  sw: r, hw: rw, reset: 0 }
+      - { name: ue_cnt, bits: "31:16", sw: r, hw: rw, reset: 0 }
+
+  - name: ecc_inj
+    offset: 0x20
+    desc: ECC error injection mask (bit 0 single-bit, bit 1 double-bit)
+    feature: ecc
+    fields: [ { name: val, bits: "1:0", sw: rw, hw: r, reset: 0 } ]
+
+  - name: arch_id
+    offset: 0xF4
+    desc: architecture identifier
+    fields: [ { name: val, width: 32, sw: r, hw: w, volatile: true } ]
+
+  - name: cap
+    offset: 0xF8
+    desc: hardware capability mask
+    fields: [ { name: val, width: 32, sw: r, hw: w, volatile: true } ]
+
+  - name: version
+    offset: 0xFC
+    desc: IP version
+    fields: [ { name: val, width: 32, sw: r, hw: w, volatile: true } ]

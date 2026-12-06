@@ -14,6 +14,8 @@ wpl = int(k.get("wpl", 4))
 ways = int(k.get("ways", 1))
 stats = bool(k.get("stats", True))
 write_back = bool(k.get("writeBack", False))
+ecc = bool(k.get("ecc", False))
+zicbom = bool(k.get("zicbom", False))
 cbit = int(k.get("cachedBit", 31))
 
 LAT = 4
@@ -38,6 +40,8 @@ for s in range(STEPS if cacheable else 0):
         vic_ptr = (vic_ptr + 1) % ways
         hits += 1
 
+cap_val = (int(zicbom) << 3) | (int(ecc) << 2) | (int(write_back) << 1) | int(stats)
+
 txt = f'''package Cache{label}Tb;
 
 import Vector::*;
@@ -47,13 +51,15 @@ import RegIf::*;
 import Cache::*;
 
 // 由 htest/mkcachetb.py 生成，勿手改。
-// 这一点：lines={lines} wpl={wpl} ways={ways} stats={stats} writeBack={write_back}
+// 这一点：lines={lines} wpl={wpl} ways={ways} stats={stats} writeBack={write_back} ecc={ecc} zicbom={zicbom}
 
 (* synthesize *)
 module mkCache{label}Tb(Empty);
   CacheIfc#(8, 32, {cbit}, {lines}, {wpl}, {ways}) c <- mkCache(CacheCfg {{
     stats: {str(stats).title()},
-    writeBack: {str(write_back).title()}
+    writeBack: {str(write_back).title()},
+    ecc: {str(ecc).title()},
+    zicbom: {str(zicbom).title()}
   }});
 
   Reg#(Bit#(8))  wait_ <- mkConfigReg(0);
@@ -113,8 +119,8 @@ module mkCache{label}Tb(Empty);
     step <= step + 1;
   endrule
 
-  Reg#(Bit#(2)) p2Step <- mkConfigReg(0);
-  // 验证 hits/cfg 寄存器并触发冲刷
+  Reg#(Bit#(3)) p2Step <- mkConfigReg(0);
+  // 验证 hits/cfg/ID 寄存器并触发冲刷
   rule check_p2_hits (phase == 2 && p2Step == 0);
     let hv <- c.regs.access(RegReq {{ addr: 0, write: False, wdata: 0, wstrb: 4'hF }});
     if ({str(stats).title()} && hv.rdata != {hits}) begin
@@ -137,7 +143,34 @@ module mkCache{label}Tb(Empty);
     p2Step <= 2;
   endrule
 
-  rule check_p2_flush (phase == 2 && p2Step == 2);
+  rule check_p2_arch (phase == 2 && p2Step == 2);
+    let av <- c.regs.access(RegReq {{ addr: 244, write: False, wdata: 0, wstrb: 4'hF }});
+    if (av.rdata != 32'h06000022) begin
+      $display("FAIL arch_id %08h, want 06000022", av.rdata);
+      bad <= True;
+    end
+    p2Step <= 3;
+  endrule
+
+  rule check_p2_cap (phase == 2 && p2Step == 3);
+    let kv <- c.regs.access(RegReq {{ addr: 248, write: False, wdata: 0, wstrb: 4'hF }});
+    if (kv.rdata != 32'h{cap_val:08X}) begin
+      $display("FAIL cap %08h, want {cap_val:08X}", kv.rdata);
+      bad <= True;
+    end
+    p2Step <= 4;
+  endrule
+
+  rule check_p2_ver (phase == 2 && p2Step == 4);
+    let vv <- c.regs.access(RegReq {{ addr: 252, write: False, wdata: 0, wstrb: 4'hF }});
+    if (vv.rdata != 32'h00030000) begin
+      $display("FAIL version %08h, want 00030000", vv.rdata);
+      bad <= True;
+    end
+    p2Step <= 5;
+  endrule
+
+  rule check_p2_flush (phase == 2 && p2Step == 5);
     let _ <- c.regs.access(RegReq {{ addr: 16, write: True, wdata: 1, wstrb: 4'hF }});
     phase <= 3;
   endrule
@@ -165,7 +198,99 @@ module mkCache{label}Tb(Empty);
     wbStep <= wbStep + 1;
   endrule
 
-  rule fin (phase == 4);
+  Reg#(Bit#(4)) eccStep <- mkConfigReg(0);
+  rule skip_p4 (phase == 4 && !{str(ecc and cacheable).title()});
+    phase <= 5;
+  endrule
+
+  rule reg_p4 (phase == 4 && {str(ecc and cacheable).title()} && !inflight &&
+               (eccStep == 0 || eccStep == 2 || eccStep == 4 || eccStep == 5 || eccStep == 7 || eccStep == 9));
+    if (eccStep == 0) begin
+      let _ <- c.regs.access(RegReq {{ addr: 32, write: True, wdata: 1, wstrb: 4'hF }});
+      eccStep <= 1;
+    end else if (eccStep == 2) begin
+      let _ <- c.regs.access(RegReq {{ addr: 32, write: True, wdata: 0, wstrb: 4'hF }});
+      eccStep <= 3;
+    end else if (eccStep == 4) begin
+      let sv <- c.regs.access(RegReq {{ addr: 28, write: False, wdata: 0, wstrb: 4'hF }});
+      if (sv.rdata[15:0] != 1) begin
+        $display("FAIL ecc ce_cnt=%0d, want 1", sv.rdata[15:0]);
+        bad <= True;
+      end
+      eccStep <= 5;
+    end else if (eccStep == 5) begin
+      let _ <- c.regs.access(RegReq {{ addr: 32, write: True, wdata: 3, wstrb: 4'hF }});
+      eccStep <= 6;
+    end else if (eccStep == 7) begin
+      let _ <- c.regs.access(RegReq {{ addr: 32, write: True, wdata: 0, wstrb: 4'hF }});
+      eccStep <= 8;
+    end else if (eccStep == 9) begin
+      let sv <- c.regs.access(RegReq {{ addr: 28, write: False, wdata: 0, wstrb: 4'hF }});
+      if (sv.rdata[31:16] != 1) begin
+        $display("FAIL ecc ue_cnt=%0d, want 1", sv.rdata[31:16]);
+        bad <= True;
+      end
+      phase <= 5;
+    end
+  endrule
+
+  rule drive_p4 (phase == 4 && {str(ecc and cacheable).title()} &&
+                 (eccStep == 1 || eccStep == 3 || eccStep == 6 || eccStep == 8));
+    Bool isWr = (eccStep == 1 || eccStep == 6);
+    Bit#(32) wd = (eccStep == 1) ? 32'h11223344 : 32'h55667788;
+    Bool send = !inflight;
+    c.up.req(send, RegReq {{ addr: base, write: isWr, wdata: wd, wstrb: 4'hF }});
+    if (send && c.up.ready) inflight <= True;
+  endrule
+
+  rule take_p4 (phase == 4 && {str(ecc and cacheable).title()} && c.up.rspValid);
+    inflight <= False;
+    if (eccStep == 3 && (c.up.rsp.err || c.up.rsp.rdata != 32'h11223344)) begin
+      $display("FAIL ecc CE read: err=%0d rdata=%08h", c.up.rsp.err, c.up.rsp.rdata);
+      bad <= True;
+    end
+    if (eccStep == 8 && !c.up.rsp.err) begin
+      $display("FAIL ecc UE read did not raise err");
+      bad <= True;
+    end
+    eccStep <= eccStep + 1;
+  endrule
+
+  Reg#(Bit#(3)) cboStep <- mkConfigReg(0);
+  rule skip_p5 (phase == 5 && !{str(zicbom and cacheable).title()});
+    phase <= 6;
+  endrule
+
+  rule drive_p5_mem (phase == 5 && {str(zicbom and cacheable).title()} && (cboStep == 0 || cboStep == 3));
+    Bool isWr = (cboStep == 0);
+    Bool send = !inflight;
+    c.up.req(send, RegReq {{ addr: base + 4, write: isWr, wdata: 32'hDEADBEEF, wstrb: 4'hF }});
+    if (send && c.up.ready) inflight <= True;
+  endrule
+
+  rule take_p5_mem (phase == 5 && {str(zicbom and cacheable).title()} && c.up.rspValid);
+    inflight <= False;
+    if (cboStep == 0) cboStep <= 1;
+    else if (cboStep == 3) begin
+      if (c.up.rsp.rdata != 32'hDEADBEEF) begin
+        $display("FAIL zicbom flush read: got %08h want DEADBEEF", c.up.rsp.rdata);
+        bad <= True;
+      end
+      phase <= 6;
+    end
+  endrule
+
+  rule reg_p5 (phase == 5 && {str(zicbom and cacheable).title()} && !inflight && (cboStep == 1 || cboStep == 2));
+    if (cboStep == 1) begin
+      let _ <- c.regs.access(RegReq {{ addr: 20, write: True, wdata: base + 4, wstrb: 4'hF }});
+      cboStep <= 2;
+    end else if (cboStep == 2) begin
+      let _ <- c.regs.access(RegReq {{ addr: 24, write: True, wdata: 2, wstrb: 4'hF }});
+      cboStep <= 3;
+    end
+  endrule
+
+  rule fin (phase == 6);
     if (bad) $display("FAILED");
     else $display("PASS cache: {hits} hits, {misses} misses (ways={ways} wb={str(write_back).lower()}) in %0d cycles", cyc);
     $finish(bad ? 1 : 0);

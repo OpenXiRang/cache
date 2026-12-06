@@ -4,6 +4,7 @@ import Vector::*;
 import ConfigReg::*;
 import RegFile::*;
 import RegIf::*;
+import Ecc::*;
 import CacheRegs::*;
 
 // 可配置路数（N 路组相联）、写回/写穿透策略与软件冲刷的一级缓存。
@@ -12,6 +13,8 @@ import CacheRegs::*;
 typedef struct {
   Bool stats;
   Bool writeBack;
+  Bool ecc;
+  Bool zicbom;
 } CacheCfg deriving (Bits, FShow);
 
 interface CacheIfc#(numeric type aw, numeric type dw,
@@ -26,9 +29,13 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
     provisos (Mul#(TDiv#(dw, 8), 8, dw), Add#(_z, 8, aw),
               Log#(wpl, lw), Add#(_a, lw, 32), Add#(_b, TLog#(lines), 32),
               Add#(_c, 16, dw), Add#(_d, 32, dw), Add#(_e, 8, dw), Add#(_f, 1, dw),
-              Add#(_w, 1, ways));
+              Add#(_g, 2, dw), Add#(_w, 1, ways));
 
-  CacheRegsIfc#(aw, dw) r <- mkCacheRegs(CacheRegsCfg { stats: cfg.stats });
+  CacheRegsIfc#(aw, dw) r <- mkCacheRegs(CacheRegsCfg {
+    stats: cfg.stats,
+    zicbom: cfg.zicbom,
+    ecc: cfg.ecc
+  });
 
   Integer nl = valueOf(lines);
   Integer nw = valueOf(wpl);
@@ -41,13 +48,20 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
   Reg#(Bit#(4))                    vicPtr <- mkConfigReg(0);
   RegFile#(Bit#(10), Bit#(32))     tag <- mkRegFile(0, fromInteger(nways * nl - 1));
   RegFile#(Bit#(16), Bit#(32))     dat <- mkRegFile(0, fromInteger(nways * nl * nw - 1));
+  RegFile#(Bit#(16), Bit#(7))      datPar = interface RegFile;
+    method Action upd(Bit#(16) a, Bit#(7) d) = noAction;
+    method Bit#(7) sub(Bit#(16) a) = 0;
+  endinterface;
+  if (cfg.ecc) datPar <- mkRegFile(0, fromInteger(nways * nl * nw - 1));
 
   Reg#(Bool)            busy <- mkConfigReg(False);
   Reg#(RegReq#(32, 32)) q    <- mkReg(unpack(0));
   Reg#(Bool)            ansV <- mkConfigReg(False);
   Reg#(Bit#(32))        ansD <- mkConfigReg(0);
+  Reg#(Bool)            ansErr <- mkConfigReg(False);
 
   Reg#(Bool)     evicting <- mkConfigReg(False);
+  Reg#(Bool)     evictCbo <- mkConfigReg(False);
   Reg#(Bit#(32)) evictAd  <- mkConfigReg(0);
   Reg#(Bit#(16)) evictIx  <- mkConfigReg(0);
   Reg#(Bit#(4))  evictWay <- mkConfigReg(0);
@@ -63,6 +77,17 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
   Reg#(Bool)     thruRd  <- mkConfigReg(False);
 
   Reg#(Bool)     flushPend[2] <- mkCReg(2, False);
+  Reg#(Bool)     cboPend[2]   <- mkCReg(2, False);
+  Reg#(Bit#(2))  cboCmdR      <- mkConfigReg(0);
+
+  function Bit#(7) parOf(Bit#(32) w);
+    Bit#(39) enc = eccEncode32(w);
+    return truncate(enc >> 32);
+  endfunction
+
+  function Bit#(7) parInj(Bit#(32) w);
+    return parOf(w) ^ {5'b0, cfg.ecc ? r.ecc_inj : 2'b0};
+  endfunction
 
   Wire#(Bool)            uV <- mkBypassWire;
   Wire#(RegReq#(32, 32)) uQ <- mkBypassWire;
@@ -92,10 +117,18 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
     r.geom_wpl_in(fromInteger(nw));
     r.cfg_ways_in(fromInteger(nways));
     r.cfg_write_back_in(cfg.writeBack ? 1 : 0);
+    r.arch_id_in(32'h0600_0022);
+    r.cap_in({28'b0, pack(cfg.zicbom), pack(cfg.ecc), pack(cfg.writeBack), pack(cfg.stats)});
+    r.version_in(32'h0003_0000);
   endrule
 
   rule sw_latch_flush (r.ctrl_flush_wr);
     flushPend[1] <= True;
+  endrule
+
+  rule sw_latch_cbo (cfg.zicbom && r.cbo_cmd_wr);
+    cboPend[1] <= True;
+    cboCmdR    <= r.cbo_cmd;
   endrule
 
   rule do_flush (!busy && flushPend[0]);
@@ -106,7 +139,38 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
     flushPend[0] <= False;
   endrule
 
-  rule accept (uV && !busy && !flushPend[0]);
+  rule do_cbo (cfg.zicbom && !busy && !flushPend[0] && cboPend[0] && !evicting);
+    Bit#(32) cboLn = lineOf(r.cbo_addr);
+    Bool cboHit = False;
+    Bit#(4) cboW = 0;
+    for (Integer w = 0; w < nways; w = w + 1) begin
+      if (vld[w][cboLn] == 1 && tag.sub(tagIx(fromInteger(w), cboLn)) == tagOf(r.cbo_addr)) begin
+        cboHit = True;
+        cboW = fromInteger(w);
+      end
+    end
+    if (!cboHit) begin
+      cboPend[0] <= False;
+    end else if (cboCmdR == 0) begin
+      vld[cboW] <= vld[cboW] & ~(1 << cboLn);
+      drt[cboW] <= drt[cboW] & ~(1 << cboLn);
+      cboPend[0] <= False;
+    end else if (cfg.writeBack && drt[cboW][cboLn] == 1) begin
+      evicting <= True;
+      evictCbo <= True;
+      evictAd  <= tag.sub(tagIx(zeroExtend(cboW), cboLn)) << (2 + lw);
+      evictIx  <= 0;
+      evictWay <= cboW;
+      evictLn  <= cboLn;
+      drt[cboW] <= drt[cboW] & ~(1 << cboLn);
+      if (cboCmdR == 2) vld[cboW] <= vld[cboW] & ~(1 << cboLn);
+    end else begin
+      if (cboCmdR == 2) vld[cboW] <= vld[cboW] & ~(1 << cboLn);
+      cboPend[0] <= False;
+    end
+  endrule
+
+  rule accept (uV && !busy && !flushPend[0] && !cboPend[0]);
     q    <= uQ;
     busy <= True;
   endrule
@@ -117,16 +181,34 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
       thru   <= True;
       thruRd <= !q.write;
     end else if (q.write && !cfg.writeBack) begin
-      if (hit) dat.upd(slt, applyStrb(dat.sub(slt), q.wdata, q.wstrb));
+      if (hit) begin
+        Bit#(32) baseD = dat.sub(slt);
+        if (cfg.ecc && q.wstrb != 4'hF) begin
+          match {.corrD, .ce, .ue} = eccDecode32({datPar.sub(slt), baseD});
+          baseD = corrD;
+        end
+        Bit#(32) nw_d = applyStrb(baseD, q.wdata, q.wstrb);
+        dat.upd(slt, nw_d);
+        if (cfg.ecc) datPar.upd(slt, parInj(nw_d));
+      end
       thru   <= True;
       thruRd <= False;
     end else if (hit) begin
       if (cfg.stats) r.hits_in(r.hits + 1);
+      Bit#(32) rawD = dat.sub(slt);
+      match {.corrD, .ce, .ue} = eccDecode32({datPar.sub(slt), rawD});
+      Bit#(32) readD = cfg.ecc ? corrD : rawD;
+      if (cfg.ecc && ce) r.ecc_sts_ce_cnt_in(r.ecc_sts_ce_cnt + 1);
+      if (cfg.ecc && ue) r.ecc_sts_ue_cnt_in(r.ecc_sts_ue_cnt + 1);
       if (q.write) begin
-        dat.upd(slt, applyStrb(dat.sub(slt), q.wdata, q.wstrb));
+        Bit#(32) nw_d = applyStrb(readD, q.wdata, q.wstrb);
+        dat.upd(slt, nw_d);
+        if (cfg.ecc) datPar.upd(slt, parInj(nw_d));
         drt[hitW] <= drt[hitW] | (1 << ln);
+        ansErr <= cfg.ecc && (q.wstrb != 4'hF) && ue;
       end else begin
-        ansD <= dat.sub(slt);
+        ansD <= readD;
+        ansErr <= cfg.ecc && ue;
       end
       ansV <= True;
     end else begin
@@ -141,6 +223,7 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
       drt[vic] <= drt[vic] & ~(1 << ln);
       if (cfg.writeBack && vld[vic][ln] == 1 && drt[vic][ln] == 1) begin
         evicting <= True;
+        evictCbo <= False;
         evictAd  <= tag.sub(tagIx(zeroExtend(vic), ln)) << (2 + lw);
         evictIx  <= 0;
         evictWay <= vic;
@@ -154,13 +237,19 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
   rule evict (evicting && dRspV);
     if (evictIx + 1 == fromInteger(nw)) begin
       evicting <= False;
-      filling  <= True;
+      if (evictCbo) begin
+        evictCbo   <= False;
+        cboPend[0] <= False;
+      end else begin
+        filling <= True;
+      end
     end else
       evictIx <= evictIx + 1;
   endrule
 
   rule fill (filling && dRspV);
     dat.upd(slotOf(zeroExtend(fillWay), fillLn, zeroExtend(fillIx)), dRspX.rdata);
+    if (cfg.ecc) datPar.upd(slotOf(zeroExtend(fillWay), fillLn, zeroExtend(fillIx)), parInj(dRspX.rdata));
     if (fillIx + 1 == fromInteger(nw)) begin
       filling      <= False;
       vld[fillWay] <= vld[fillWay] | (1 << fillLn);
@@ -174,11 +263,13 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
   rule thruDone (thru && dRspV);
     thru <= False;
     ansD <= thruRd ? dRspX.rdata : 0;
+    ansErr <= dRspX.err;
     ansV <= True;
   endrule
 
   rule finish (ansV);
     ansV <= False;
+    ansErr <= False;
     busy <= False;
   endrule
 
@@ -187,9 +278,9 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
       uV._write(v);
       uQ._write(x);
     endmethod
-    method Bool ready = !busy && !flushPend[0];
+    method Bool ready = !busy && !flushPend[0] && !cboPend[0];
     method Bool rspValid = ansV;
-    method RegRsp#(32) rsp = RegRsp { rdata: ansD, err: False };
+    method RegRsp#(32) rsp = RegRsp { rdata: ansD, err: ansErr };
   endinterface
 
   interface RegManager down;
@@ -198,7 +289,9 @@ module mkCache#(CacheCfg cfg)(CacheIfc#(aw, dw, cachedBit, lines, wpl, ways))
       thru ? q
            : (evicting
               ? RegReq { addr: evictAd + (zeroExtend(evictIx) << 2), write: True,
-                         wdata: dat.sub(slotOf(zeroExtend(evictWay), evictLn, zeroExtend(evictIx))),
+                         wdata: (cfg.ecc ? tpl_1(eccDecode32({datPar.sub(slotOf(zeroExtend(evictWay), evictLn, zeroExtend(evictIx))),
+                                                               dat.sub(slotOf(zeroExtend(evictWay), evictLn, zeroExtend(evictIx)))}))
+                                         : dat.sub(slotOf(zeroExtend(evictWay), evictLn, zeroExtend(evictIx)))),
                          wstrb: 4'hF }
               : RegReq { addr: fillAd + (zeroExtend(fillIx) << 2), write: False,
                          wdata: 0, wstrb: 4'hF });
