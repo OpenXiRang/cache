@@ -25,3 +25,16 @@ regs:
     fields:
       - { name: lines, bits: "15:0",  sw: r, hw: w, volatile: true }
       - { name: wpl,   bits: "31:16", sw: r, hw: w, volatile: true }
+
+  - name: cfg
+    offset: 0x0C
+    desc: associativity ways and write-back capability
+    fields:
+      - { name: ways,       bits: "7:0", sw: r, hw: w, volatile: true }
+      - { name: write_back, bits: "8:8", sw: r, hw: w, volatile: true }
+
+  - name: ctrl
+    offset: 0x10
+    desc: cache maintenance control
+    fields:
+      - { name: flush, bits: "0:0", sw: w, hw: r, swmod: true }
