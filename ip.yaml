@@ -65,7 +65,6 @@ features:
   zicbom:
     type: bool
     default: false
-    desc: 写回策略（关为写穿透）
 emit:
 - kind: bsv
   package: Cache
@@ -85,23 +84,6 @@ emit:
     - 32
 deps:
   hwcore: ^0.1
-area:
-  base:
-    points:
-      '1': 4102.0
-      '4': 11126.92
-      '8': 17020.64
-      '32': 60374.44
-    per: lines
-  params:
-    wpl:
-      points:
-        '1': -9071.44
-        '2': -6074.04
-        '4': 0.0
-        '8': 11103.68
-  margin: 0.1798
-  model: points-additive
 test:
   noarea:
   - cachedBit
