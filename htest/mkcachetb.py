@@ -12,6 +12,8 @@ k = cfg.get("knobs", {})
 lines = int(k.get("lines", 8))
 wpl = int(k.get("wpl", 4))
 ways = int(k.get("ways", 1))
+level = int(k.get("level", 1))
+repl = str(k.get("repl", "fifo"))
 stats = bool(k.get("stats", True))
 write_back = bool(k.get("writeBack", False))
 ecc = bool(k.get("ecc", False))
@@ -56,6 +58,8 @@ import Cache::*;
 (* synthesize *)
 module mkCache{label}Tb(Empty);
   CacheIfc#(8, 32, {cbit}, {lines}, {wpl}, {ways}) c <- mkCache(CacheCfg {{
+    level: {level},
+    repl: "{repl}",
     stats: {str(stats).title()},
     writeBack: {str(write_back).title()},
     ecc: {str(ecc).title()},

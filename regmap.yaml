@@ -30,6 +30,7 @@ regs:
     fields:
       - { name: ways,       bits: "7:0", sw: r, hw: w, volatile: true }
       - { name: write_back, bits: "8:8", sw: r, hw: w, volatile: true }
+      - { name: level,      bits: "15:12", sw: r, hw: w, volatile: true }
 
   - name: ctrl
     offset: 0x10

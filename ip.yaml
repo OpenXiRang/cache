@@ -5,10 +5,9 @@ kind: ip
 lang:
 - bsv
 identity:
-  slug: cache-tapeout-bsv
-  display_name: Direct mapped write through cache
-  summary: 'A first level cache between a core and the fabric: direct mapped, write
-    through, allocate on read.'
+  slug: cache-xirang-bsv
+  display_name: Multi-level configurable L1/L2/L3 cache
+  summary: Configurable N-way set-associative L1/L2/L3 cache with FIFO/PLRU/LRU/Random replacement, write-back/write-through, Hsiao SECDED ECC, and Zicbom.
   category: memory
   subcategories:
   - cache
@@ -25,37 +24,38 @@ params:
   cachedBit:
     type: int
     default: 31
-    range:
-    - 0
-    - 31
-    desc: 地址的第几位为 1 才可缓存。外设不是内存，缓存了语义就错
+    range: [0, 31]
+    desc: Address bit that marks cacheable memory vs MMIO bypass.
   lines:
     type: int
     default: 8
-    range:
-    - 1
-    - 256
-    desc: 行数。直接映射，一行一个标签
+    range: [1, 256]
+    desc: Number of cache sets.
   wpl:
     type: int
     default: 4
-    range:
-    - 1
-    - 16
-    desc: 每行几个字。缺失时整行拉回来，所以它也是填充的拍数
+    range: [1, 16]
+    desc: Words per cache line.
   ways:
     type: choice
-    values:
-    - 1
-    - 2
-    - 4
+    values: [1, 2, 4, 8]
     default: 1
-    desc: 组相联路数
+    desc: Set associativity ways.
 features:
+  level:
+    type: choice
+    values: [1, 2, 3]
+    default: 1
+    desc: Cache hierarchy level (L1, L2, L3).
+  repl:
+    type: choice
+    values: [fifo, plru, lru, random]
+    default: fifo
+    desc: Replacement policy.
   stats:
     type: bool
     default: true
-    desc: 命中与缺失计数。量命中率要，流片可以关
+    desc: Hit and miss counters.
   writeBack:
     type: bool
     default: false
@@ -65,6 +65,14 @@ features:
   zicbom:
     type: bool
     default: false
+tasks:
+  cascade:
+    desc: Multi-level L1 -> L2 -> L3 cascade verification with stalled downstream memory
+    run: bash htest/cascade.sh {{out}}
+    timeout: 600
+test:
+  upstream:
+  - { name: cascade, task: cascade, timeout: 600 }
 emit:
 - kind: bsv
   package: Cache
@@ -74,21 +82,9 @@ emit:
   pins:
   - name: up
     type: RegTarget
-    targs:
-    - 32
-    - 32
+    targs: [32, 32]
   - name: down
     type: RegManager
-    targs:
-    - 32
-    - 32
+    targs: [32, 32]
 deps:
   hwcore: ^0.1
-test:
-  noarea:
-  - cachedBit
-  - ecc
-  - stats
-  - ways
-  - writeBack
-  - zicbom
